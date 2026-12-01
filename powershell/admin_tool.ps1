@@ -28,7 +28,7 @@ $script:Inv = [System.Globalization.CultureInfo]::InvariantCulture
 function Write-Titulo   { param([string]$Texto) Write-Host ""; Write-Host "=== $Texto ===" -ForegroundColor Cyan; Write-Host "" }
 function Write-MsgError { param([string]$Texto) Write-Host "[ERROR] $Texto" -ForegroundColor Red }
 function Write-MsgAviso { param([string]$Texto) Write-Host "[AVISO] $Texto" -ForegroundColor Yellow }
-
+function Write-MsgOk    { param([string]$Texto) Write-Host "[OK] $Texto" -ForegroundColor Green }
 function Wait-Enter     { Write-Host ""; [void](Read-Host "Presione Enter para volver al menú") }
 
 # Convierte bytes a una unidad legible (KB, MB, GB...).
@@ -61,6 +61,26 @@ function ConvertTo-RutaUsuario {
     if ($ruta -like '~*') { $ruta = $HOME + $ruta.Substring(1) }
     if ($ruta -match '^[A-Za-z]:$') { $ruta += '\' }
     $ruta
+}
+
+# Recorre un directorio y devuelve todos sus archivos, sin entrar en puntos de
+# reanálisis (junctions, enlaces simbólicos o volúmenes montados en carpetas).
+# Es el equivalente a "find -xdev" de Linux y evita ciclos y conteos dobles.
+# Los directorios sin permiso de lectura se omiten en silencio.
+function Get-ArchivosRecursivos {
+    param([string]$Raiz)
+    $pila = New-Object 'System.Collections.Generic.Stack[System.IO.DirectoryInfo]'
+    $pila.Push((New-Object System.IO.DirectoryInfo $Raiz))
+    while ($pila.Count -gt 0) {
+        $dir = $pila.Pop()
+        try { $entradas = $dir.GetFileSystemInfos() } catch { continue }
+        foreach ($e in $entradas) {
+            if ($e -is [System.IO.DirectoryInfo]) {
+                if (-not ($e.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { $pila.Push($e) }
+            }
+            else { $e }
+        }
+    }
 }
 
 #------------------------------------------------------------------------------
@@ -258,7 +278,156 @@ function Show-ArchivosGrandes {
     Write-Host ([string]::Format($script:Inv, '{0} archivos revisados en {1:0.0} s.', $revisados, $reloj.Elapsed.TotalSeconds))
 }
 
+#------------------------------------------------------------------------------
+# Opción 4: memoria libre y swap en uso
+#------------------------------------------------------------------------------
+function Show-Memoria {
+    Write-Titulo '4. Memoria libre y swap en uso'
 
+    # Win32_OperatingSystem entrega la memoria en KB.
+    $so = Get-CimInstance Win32_OperatingSystem
+    $memTotal = [uint64]$so.TotalVisibleMemorySize * 1KB
+    $memLibre = [uint64]$so.FreePhysicalMemory * 1KB
+    $memUso   = $memTotal - $memLibre
+
+    Write-Host 'MEMORIA RAM'
+    @(
+        [pscustomobject]@{ Concepto = 'Total';  Bytes = $memTotal; Legible = Format-Legible $memTotal; Porcentaje = '' }
+        [pscustomobject]@{ Concepto = 'Libre';  Bytes = $memLibre; Legible = Format-Legible $memLibre; Porcentaje = Format-Porcentaje $memLibre $memTotal }
+        [pscustomobject]@{ Concepto = 'En uso'; Bytes = $memUso;   Legible = Format-Legible $memUso;   Porcentaje = Format-Porcentaje $memUso $memTotal }
+    ) | Format-Table -AutoSize | Out-Host
+
+    # En Windows el espacio de swap es el archivo de paginación (pagefile.sys).
+    # Win32_PageFileUsage entrega los valores en MB; puede haber varios archivos.
+    Write-Host 'SWAP (archivo de paginación)'
+    $paginacion = @(Get-CimInstance Win32_PageFileUsage)
+    if ($paginacion.Count -eq 0) {
+        Write-Host '  No hay archivo de paginación configurado en el sistema.'
+        return
+    }
+    $swapTotal = [uint64](($paginacion | Measure-Object -Property AllocatedBaseSize -Sum).Sum) * 1MB
+    $swapUso   = [uint64](($paginacion | Measure-Object -Property CurrentUsage -Sum).Sum) * 1MB
+    $swapLibre = $swapTotal - $swapUso
+
+    @(
+        [pscustomobject]@{ Concepto = 'Total';  Bytes = $swapTotal; Legible = Format-Legible $swapTotal; Porcentaje = '' }
+        [pscustomobject]@{ Concepto = 'En uso'; Bytes = $swapUso;   Legible = Format-Legible $swapUso;   Porcentaje = Format-Porcentaje $swapUso $swapTotal }
+        [pscustomobject]@{ Concepto = 'Libre';  Bytes = $swapLibre; Legible = Format-Legible $swapLibre; Porcentaje = Format-Porcentaje $swapLibre $swapTotal }
+    ) | Format-Table -AutoSize | Out-Host
+
+    Write-Host ('Archivo(s) de paginación: ' + (($paginacion | ForEach-Object { $_.Name }) -join ', '))
+}
+
+#------------------------------------------------------------------------------
+# Opción 5: copia de seguridad a memoria USB con catálogo
+#------------------------------------------------------------------------------
+
+# Devuelve las unidades lógicas que están en una memoria USB:
+#  - unidades marcadas como extraíbles (DriveType = 2), y
+#  - unidades de discos cuyo bus es USB (discos externos que Windows
+#    reporta como "locales"), siguiendo disco -> partición -> unidad.
+function Get-UnidadesUsb {
+    $letras = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=2' | ForEach-Object { $_.DeviceID })
+    try {
+        $letras += @(Get-CimInstance Win32_DiskDrive -Filter "InterfaceType='USB'" |
+            Get-CimAssociatedInstance -ResultClassName Win32_DiskPartition |
+            Get-CimAssociatedInstance -ResultClassName Win32_LogicalDisk |
+            ForEach-Object { $_.DeviceID })
+    }
+    catch { }
+    $letras | Where-Object { $_ } | Sort-Object -Unique | ForEach-Object {
+        Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$_'"
+    } | Where-Object { $_.Size }    # descarta lectores de tarjetas vacíos
+}
+
+function Invoke-Backup {
+    Write-Titulo '5. Copia de seguridad a memoria USB'
+
+    # 1) Directorio de origen
+    $origen = ConvertTo-RutaUsuario (Read-Host 'Directorio a respaldar (puede pegar la ruta)')
+    if (-not $origen -or -not (Test-Path -LiteralPath $origen -PathType Container)) {
+        Write-MsgError "El directorio '$origen' no existe."
+        return
+    }
+    $itemOrigen = Get-Item -LiteralPath $origen -Force
+    $origen = $itemOrigen.FullName
+
+    # 2) Memoria USB de destino
+    $usbs = @(Get-UnidadesUsb)
+    $destinoBase = $null
+    if ($usbs.Count -eq 0) {
+        Write-MsgAviso 'No se detectó ninguna memoria USB conectada.'
+        $destinoBase = ConvertTo-RutaUsuario (Read-Host 'Escriba la unidad o ruta de destino (Enter para cancelar)')
+        if (-not $destinoBase) { Write-Host 'Operación cancelada.'; return }
+    }
+    else {
+        Write-Host ''
+        Write-Host 'Memorias USB detectadas:'
+        for ($i = 0; $i -lt $usbs.Count; $i++) {
+            Write-Host ("  {0,2}) {1}\  {2}  ({3} libres)" -f ($i + 1), $usbs[$i].DeviceID, $usbs[$i].VolumeName, (Format-Legible $usbs[$i].FreeSpace))
+        }
+        Write-Host ''
+        $sel = Read-Host "Elija la USB de destino [1-$($usbs.Count)]"
+        if ($sel -match '^\d+$' -and [int]$sel -ge 1 -and [int]$sel -le $usbs.Count) {
+            $destinoBase = $usbs[[int]$sel - 1].DeviceID + '\'
+        }
+        else { Write-MsgError "Selección inválida: '$sel'."; return }
+    }
+
+    if (-not (Test-Path -LiteralPath $destinoBase -PathType Container)) {
+        Write-MsgError "El destino '$destinoBase' no existe."
+        return
+    }
+    $destinoBase = (Get-Item -LiteralPath $destinoBase -Force).FullName
+
+    $prefijoOrigen = $origen.TrimEnd('\') + '\'
+    if ($destinoBase -eq $origen -or $destinoBase.StartsWith($prefijoOrigen, [StringComparison]::OrdinalIgnoreCase)) {
+        Write-MsgError 'La USB está dentro del directorio a respaldar; la copia sería recursiva.'
+        return
+    }
+
+    # 3) Inventario del origen y verificación de espacio
+    Write-Host ''
+    Write-Host 'Analizando el directorio de origen...'
+    $archivos = @(Get-ArchivosRecursivos $origen)
+    $requerido = [uint64](($archivos | Measure-Object -Property Length -Sum).Sum)
+    $libre = [uint64](New-Object System.IO.DriveInfo ([System.IO.Path]::GetPathRoot($destinoBase))).AvailableFreeSpace
+
+    Write-Host ("Archivos a copiar: {0}" -f $archivos.Count)
+    Write-Host ("Tamaño a copiar:   {0} bytes ({1})" -f $requerido, (Format-Legible $requerido))
+    Write-Host ("Libre en destino:  {0} bytes ({1})" -f $libre, (Format-Legible $libre))
+    Write-Host ''
+    if ($requerido -gt $libre) { Write-MsgError 'Espacio insuficiente en la USB.'; return }
+
+    # 4) Copia con robocopy
+    $nombre = if ($itemOrigen.Parent) { $itemOrigen.Name } else { 'raiz_' + $origen.Substring(0, 1) }
+    $destino = Join-Path $destinoBase ('backup_{0}_{1}' -f $nombre, (Get-Date -Format 'yyyyMMdd_HHmmss'))
+    $catalogo = Join-Path $destino 'catalogo.csv'
+    New-Item -ItemType Directory -Path $destino | Out-Null
+
+    Write-Host "Copiando archivos a '$destino'..."
+    # /E subcarpetas (incluidas vacías)   /COPY:DAT datos, atributos y fechas
+    # /DCOPY:T fechas de carpetas          /XJ no sigue junctions (evita ciclos)
+    # /R:1 /W:1 un reintento de 1 s        /NP /NFL /NDL /NJH salida resumida
+    & robocopy.exe $origen (Join-Path $destino $nombre) /E /COPY:DAT /DCOPY:T /XJ /R:1 /W:1 /NP /NFL /NDL /NJH | Out-Host
+    # Códigos de robocopy: 0-7 éxito (con o sin cambios); 8 o más, hubo fallos.
+    if ($LASTEXITCODE -lt 8) { Write-MsgOk 'Archivos copiados.' }
+    else { Write-MsgAviso "Algunos archivos no se copiaron (código de robocopy: $LASTEXITCODE). Revise permisos o el límite de 4 GB por archivo en FAT32." }
+
+    # 5) Catálogo: nombre (ruta relativa al origen) y fecha de última modificación.
+    $largoPrefijo = $prefijoOrigen.Length
+    $archivos | Sort-Object FullName | ForEach-Object {
+        [pscustomobject]@{
+            Archivo             = $_.FullName.Substring($largoPrefijo)
+            Ultima_modificacion = $_.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')
+        }
+    } | Export-Csv -LiteralPath $catalogo -Delimiter ';' -NoTypeInformation -Encoding UTF8
+
+    Write-MsgOk ("Catálogo generado con {0} archivos: {1}" -f $archivos.Count, $catalogo)
+    Write-Host ''
+    Write-Host 'Primeras líneas del catálogo:'
+    Get-Content -LiteralPath $catalogo -TotalCount 6 | ForEach-Object { Write-Host "  $_" }
+}
 
 #------------------------------------------------------------------------------
 # Menú principal
