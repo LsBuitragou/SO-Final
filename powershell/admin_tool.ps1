@@ -10,7 +10,6 @@
 
 .NOTES
     Universidad Icesi - Sistemas Operacionales - Proyecto Final
-    Integrantes: <Nombre 1>, <Nombre 2>, <Nombre 3>
 
     Uso (en una consola de PowerShell abierta como Administrador):
         powershell -ExecutionPolicy Bypass -File .\admin_tool.ps1

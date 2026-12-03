@@ -5,7 +5,7 @@
 # Implementada en Bash, usando AWK para filtrar, calcular y formatear datos.
 #
 # Universidad Icesi - Sistemas Operacionales - Proyecto Final
-# Integrantes: <Nombre 1>, <Nombre 2>, <Nombre 3>
+# 
 #
 # Uso:
 #   chmod +x admin_tool.sh
